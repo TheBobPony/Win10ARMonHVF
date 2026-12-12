@@ -65,6 +65,28 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
 - **Build 16176:** Setup has no USB 3 driver, so set the VM's USB controller to USB 2.0. Keyboard and mouse still don't work in Setup on QEMU/UTM, even without the patch, so installing isn't tested.
 - Only 16299 has been installed all the way to the desktop. The others were tested by booting to Setup and using the keyboard there.
 
+## Built-in apps close as soon as they open
+
+Microsoft Store, Photos, Camera, Mail, Sticky Notes and other built-in apps may close immediately, while Settings and Calculator work. This isn't caused by the patch. Windows 10 ships many of its built-in apps as 32-bit ARM, and Apple Silicon can't run 32-bit ARM code at all. The fix is to replace them with the 64-bit ARM versions from Microsoft.
+
+1. Connect the VM to the internet.
+2. Open Command Prompt as administrator and run:
+
+   ```
+   powershell -c "Get-CimInstance -Namespace root/cimv2/mdm/dmmap -ClassName MDM_EnterpriseModernAppManagement_AppManagement01 | Invoke-CimMethod -MethodName UpdateScanMethod"
+   ```
+
+   This asks Windows to update its Store apps in the background, without opening the Store.
+3. Wait about 10 minutes, then run the same command again. The first run updates the Microsoft Store. The second updates most of the other apps.
+
+To see which apps are still 32-bit ARM:
+
+```
+powershell -c "Get-AppxPackage | ? {$_.Architecture -eq 'Arm' -and -not $_.IsFramework} | select Name,Version"
+```
+
+Tested on build 19045 (22H2). After two runs, Paint, OneNote and some Xbox components were still 32-bit ARM, so those may keep closing.
+
 ## Notes
 
 - A Windows update that replaces the kernel brings the crash back.
