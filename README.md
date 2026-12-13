@@ -87,7 +87,25 @@ powershell -c "Get-AppxPackage | ? {$_.Architecture -eq 'Arm' -and -not $_.IsFra
 
 Tested on build 19045 (22H2). After two runs, Paint, OneNote and some Xbox components were still 32-bit ARM, so those may keep closing.
 
+## Patching single files
+
+The `tools` folder has standalone patchers for each file, for example to fix an installed system or an image you build yourself. Each takes an input file and an output file, and uses the same patch code as the main script:
+
+```
+python3 tools/patch_nt.py ntoskrnl.exe ntoskrnl-patched.exe
+python3 tools/patch_hal.py hal.dll hal-patched.dll
+python3 tools/patch_pci.py pci.sys pci-patched.sys
+```
+
+| Tool | File | Builds that need it |
+|---|---|---|
+| `patch_nt.py` | `Windows\System32\ntoskrnl.exe` | all supported builds |
+| `patch_hal.py` | `Windows\System32\hal.dll` | 16176 to 18267 |
+| `patch_pci.py` | `Windows\System32\drivers\pci.sys` | 16176 to 18267 |
+
+Exit codes: 0 patched, 3 already patched (the file is copied unchanged), 4 not needed, 5 unrecognized file (nothing is written). Tested on the original files from builds 16176, 16296, 16299, 17133, 17134, 17760, 17763, 18267, 18348, 18363 and 19044. The patched files aren't signed by Microsoft, so Windows still needs driver signature enforcement disabled (**7** at Startup Settings).
+
 ## Notes
 
 - A Windows update that replaces the kernel brings the crash back.
-- The `tools` folder contains the standalone helpers used while developing the fix. The script doesn't need them.
+- The other files in `tools` are helpers used while developing the fix: `isoinplace.py` replaces files inside an ISO, `bcd_loadoptions.py` and `regf.py` read and edit BCD files. The script doesn't need them.

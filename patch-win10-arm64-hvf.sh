@@ -152,7 +152,7 @@ KERNEL = [
     # 19041-19045
     (P(0x9100212a, 0xf9000120, 0x528007eb, 0x91002148, 0xf8010d29, 0xf8010548),
      P(0x9100212a, 0xf9000120, 0x528007eb, 0x91004128, 0xa900a528, 0xaa0803e9)),
-    # 16176 (same loop, different order)
+    # 16176-18363 (same loop, different order)
     (P(0x91002148, 0xf8010548, 0x5100056b, 0xf8010d29, 0x35ffff8b),
      P(0x91004128, 0xa900a528, 0x5100056b, 0xaa0803e9, 0x35ffff8b)),
 ]
