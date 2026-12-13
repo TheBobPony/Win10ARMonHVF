@@ -1,4 +1,4 @@
-"""Win10ARMonHVF: patch hal.dll from Windows 10 ARM64 builds 16176-18267.
+"""Win10ARMonHVF: patch hal.dll from Windows 10 ARM64 builds 14324-18267.
 Their GICv3 interrupt-controller driver expects secure firmware to have set
 the controller up. Virtual machines have no such firmware. Three fixes:
   probe:  accept a GICv3 without Security Extensions (otherwise boot hangs
@@ -25,7 +25,7 @@ def pe_checksum(d):
     s = (s & 0xffff) + (s >> 16)
     return (s + len(d)) & 0xffffffff, co
 
-# --- hal.dll (builds 16176-18267). Their GICv3 driver expects secure firmware
+# --- hal.dll (builds 14324-18267). Their GICv3 driver expects secure firmware
 # to have set up the interrupt controller; VMs have none. Three fixes:
 #   probe:  accept a GICv3 without Security Extensions (otherwise: hang at boot logo)
 #   percpu: also put SGIs/PPIs in Group 1 (GICR_IGROUPR0), as build 18348 does
@@ -39,8 +39,22 @@ def hal_sites(d):
         if off & 0x8000000: off -= 0x10000000
         t = o + off
         return 0 <= t < len(d) - 4 and want(W(t))
+    def orig(o, want):                 # the store at o (or the one its hook moved): (word, hooked)
+        w = W(o)
+        if want(w): return w, False
+        if isb(w, o, want):
+            off = (w & 0x3ffffff) << 2
+            return W(o + (off - 0x10000000 if off & 0x8000000 else off)), True
+        return None, None
+    def lit(o):                        # value loaded by ldr xT,<literal> at o, else None
+        w = W(o)
+        if (w & 0xff000000) != 0x58000000: return None
+        t = o + (((w >> 5) & 0x7ffff) - (0x80000 if w & 0x800000 else 0)) * 4
+        return struct.unpack_from('<Q', d, t)[0] if 0 <= t < len(d) - 8 else None
     st180 = lambda x: (x & 0xffc00000) == 0xb9000000 and (x >> 10) & 0xfff == 0x60
     streg = lambda x: (x & 0xffe0fc00) == 0xb8207800
+    strro = lambda x: (x & 0xffe0fc00) == 0xb8206800      # str wT,[xN,xM]
+    struxtw = lambda x: (x & 0xffe0fc00) == 0xb8204800    # str wT,[xN,wM,uxtw]
     out = {'probe': [], 'percpu': [], 'dist': []}
     for o in range(0x400, len(d) - 64, 4):
         w = W(o)
@@ -51,7 +65,14 @@ def hal_sites(d):
         # percpu: str wA,[xB,#0x180] ; mrs xT,ICC_CTLR_EL1
         n = W(o + 4)
         if (n & 0xffffffe0) == 0xd538cc80 and (st180(w) or isb(w, o, st180)):
-            out['percpu'].append((o, not st180(w), n & 31))
+            out['percpu'].append((o, not st180(w), 'imm', n & 31))
+        # percpu, build 14324: ldr xM,=0x10180 ... mov wV,#-1 ; str wV,[xB,xM]  (clear all GICR_ICENABLER0)
+        ow, hk = orig(o, strro)
+        if ow is not None:
+            m = (ow >> 16) & 31
+            if any(lit(o - 4*k) == 0x10180 and W(o - 4*k) & 31 == m for k in range(1, 7)) \
+                    and any(W(o - 4*k) == 0x12800000 | ow & 31 for k in range(1, 4)):
+                out['percpu'].append((o, hk, 'reg', m))
         # dist: add wR,wI,#0x60 ... str wV,[xB,xR,lsl #2] ... add wX,wY,#0xc00
         if streg(w) or isb(w, o, streg):
             r = None
@@ -59,7 +80,14 @@ def hal_sites(d):
                 a = W(o - 4*k)
                 if (a & 0xfffffc00) == 0x11018000: r = a & 31; break
             if r is None or not any((W(o + 4*k) & 0xfffffc00) == 0x11300000 for k in range(1, 12)): continue
-            if not streg(w) or (w >> 16) & 31 == r: out['dist'].append((o, not streg(w), r))
+            if not streg(w) or (w >> 16) & 31 == r: out['dist'].append((o, not streg(w), 'lsl', r))
+        # dist, build 14324: mov wI,#0x180 ... str wV,[xB,wI,uxtw] ... add wI,wI,#4  (GICD_ICENABLER loop)
+        ow, hk = orig(o, struxtw)
+        if ow is not None:
+            m = (ow >> 16) & 31
+            if any(W(o - 4*k) == 0x52803000 | m for k in range(1, 5)) \
+                    and any(W(o + 4*k) == 0x11001000 | m << 5 | m for k in range(1, 4)):
+                out['dist'].append((o, hk, 'uxtw', m))
     return out
 
 def text_cave(d, off, size):
@@ -87,12 +115,15 @@ def cmd_hal(src, dst):
         o = st[k][0][0]; w = struct.unpack_from('<I', d, o)[0]
         if k == 'probe':
             struct.pack_into('<I', d, o, 0x14000003); continue
-        if k == 'percpu':      # orig ; movn wT,#0 ; str wT,[xB,#0x80] ; b back
-            t = st[k][0][2]; b = (w >> 5) & 31
-            code = [w, 0x12800000 | t, 0xb9008000 | b << 5 | t]
-        else:                  # orig ; sub wR,wR,#0x40 ; str wV,[xB,xR,lsl #2] ; b back
-            r = st[k][0][2]
+        form, r = st[k][0][2], st[k][0][3]
+        if form == 'imm':      # orig ; movn wT,#0 ; str wT,[xB,#0x80] ; b back
+            code = [w, 0x12800000 | r, 0xb9008000 | ((w >> 5) & 31) << 5 | r]
+        elif form == 'reg':    # orig ; sub xM,xM,#0x100 ; str wV,[xB,xM] ; add xM,xM,#0x100 ; b back
+            code = [w, 0xd1040000 | r << 5 | r, w, 0x91040000 | r << 5 | r]
+        elif form == 'lsl':    # orig ; sub wR,wR,#0x40 ; str wV,[xB,xR,lsl #2] ; b back
             code = [w, 0x51010000 | r << 5 | r, w]
+        else:                  # orig ; sub wI,wI,#0x100 ; str wV,[xB,wI,uxtw] ; add wI,wI,#0x100 ; b back
+            code = [w, 0x51040000 | r << 5 | r, w, 0x11040000 | r << 5 | r]
         c = text_cave(d, o, 4 * (len(code) + 1))
         if not c: print('no room for code cave'); return 5
         co, delta = c

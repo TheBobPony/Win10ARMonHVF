@@ -6,7 +6,7 @@ Windows 10 ARM64 (builds 19041–19045) crashes during Setup on Macs with Apple 
 
 The cause is one instruction in the Windows kernel that Apple Silicon won't run. This script makes a copy of your Windows 10 ARM64 ISO with that instruction replaced by an equivalent one.
 
-Older builds (16176 to 18363, including the 1709, 1803, 1809 and 1909 releases) have the same instruction. Builds up to 1809 also hang at the boot logo; for those the script also fixes `hal.dll` and `pci.sys`. It checks each file and patches only what that build needs.
+Older builds (16176 to 18363, including the 1709, 1803, 1809 and 1909 releases, and Windows Server 2016 Technical Preview 5 build 14324) have the same instruction. Builds up to 1809 also hang at the boot logo; for those the script also fixes `hal.dll` and `pci.sys`. It checks each file and patches only what that build needs.
 
 ![Windows 10 version 1709 (build 16299.461) running in Parallels on an Apple M5 MacBook Air](screenshots/win10-1709-parallels-m5.webp)
 
@@ -43,7 +43,7 @@ The menu is needed because the patched files no longer carry Microsoft's signatu
 
 ## Supported builds
 
-Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), and Insider builds 16176, 16296, 17133, 17760, 18267 and 18348. For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
+Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), Insider builds 16176, 16296, 17133, 17760, 18267 and 18348, and Windows Server 2016 build 14324. For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
 
 ### Older builds
 
@@ -59,11 +59,18 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
 | 17760 | patched | patched | patched | boots, keyboard works |
 | 18267 | patched | patched | patched | boots, keyboard works |
 | 18348 | patched | not needed | not needed | boots, keyboard works |
+| 14324 (Server 2016 TP5) | patched | patched | patched | installs and reaches the desktop (see below) |
 
 - **Interrupt controller (`hal.dll`):** before build 18348 (1903), the HAL expects firmware setup that VMs don't do. The patch lets it accept the VM's interrupt controller (GICv3) and route interrupts itself.
 - **PCI driver (`pci.sys`):** before build 18348, it uses an instruction pattern that Apple's hypervisor can't handle. The patch replaces it.
 - **Build 16176:** Setup has no USB 3 driver, so set the VM's USB controller to USB 2.0. Keyboard and mouse still don't work in Setup on QEMU/UTM, even without the patch, so installing isn't tested.
-- Only 16299 has been installed all the way to the desktop. The others were tested by booting to Setup and using the keyboard there.
+- **Build 14324 (Windows Server 2016 Technical Preview 5):** installs and reaches the desktop. It needs a few things the other builds don't:
+  - **Disk:** Setup has no NVMe driver, and its AHCI (SATA) driver fails to start (Code 31). Use a VirtIO disk and load the VirtIO block driver, `viostor\w10\ARM64` from the [Red Hat VirtIO driver package](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/) (tested with 0.1.302), with **Load driver** on Setup's disk page. In QEMU: `-device virtio-blk-pci,drive=hd`.
+  - **Boot menu:** this build uses the older text **Advanced Boot Options** screen, where pressing 7 does nothing. Press **F8** at the Windows Boot Manager if it doesn't appear, use the arrow keys to select **Disable Driver Signature Enforcement**, then press **Enter**. Its position changes: Down 7 times in Setup, 8 times after installing, and 9 when **Repair Your Computer** is also listed.
+  - **Clock:** the build expires on 15 July 2016, so set the VM's clock to April 2016 (QEMU: `-rtc base=2016-04-20,clock=vm`).
+  - **Mouse:** the absolute USB tablet doesn't click. Use a USB mouse instead (QEMU: `-device usb-mouse` in place of `-device usb-tablet`). The keyboard works on USB 3 (xHCI).
+  - **Known issues:** the Start menu doesn't open, so use **Win+R** to run programs. PowerShell can't start (this preview has no .NET).
+- Only 16299 and 14324 have been installed all the way to the desktop. The others were tested by booting to Setup and using the keyboard there.
 
 ## Built-in apps close as soon as they open
 
@@ -100,10 +107,10 @@ python3 tools/patch_pci.py pci.sys pci-patched.sys
 | Tool | File | Builds that need it |
 |---|---|---|
 | `patch_nt.py` | `Windows\System32\ntoskrnl.exe` | all supported builds |
-| `patch_hal.py` | `Windows\System32\hal.dll` | 16176 to 18267 |
-| `patch_pci.py` | `Windows\System32\drivers\pci.sys` | 16176 to 18267 |
+| `patch_hal.py` | `Windows\System32\hal.dll` | 14324 to 18267 |
+| `patch_pci.py` | `Windows\System32\drivers\pci.sys` | 14324 to 18267 |
 
-Exit codes: 0 patched, 3 already patched (the file is copied unchanged), 4 not needed, 5 unrecognized file (nothing is written). Tested on the original files from builds 16176, 16296, 16299, 17133, 17134, 17760, 17763, 18267, 18348, 18363 and 19044. The patched files aren't signed by Microsoft, so Windows still needs driver signature enforcement disabled (**7** at Startup Settings).
+Exit codes: 0 patched, 3 already patched (the file is copied unchanged), 4 not needed, 5 unrecognized file (nothing is written). Tested on the original files from builds 14324, 16176, 16296, 16299, 17133, 17134, 17760, 17763, 18267, 18348, 18363 and 19044. The patched files aren't signed by Microsoft, so Windows still needs driver signature enforcement disabled (**7** at Startup Settings).
 
 ## Notes
 

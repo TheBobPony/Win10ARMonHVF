@@ -4,7 +4,7 @@ its own data register) with equivalent code:
     old: add x8,x10,#8 ; str x9,[x9,#16]! ; str x8,[x10],#16
     new: add x8,x9,#16 ; stp x8,x9,[x9,#8]  ; mov x9,x8
 Builds 16176-18363 order these instructions differently from builds
-19041-19045, so each range has its own pattern.
+19041-19045, and build 14324 uses other registers, so each has its own pattern.
 After patching, the whole kernel is scanned to make sure no such instruction
 is left.
 
@@ -26,6 +26,9 @@ KERNEL = [
     # 16176-18363 (same loop, different order)
     (P(0x91002148, 0xf8010548, 0x5100056b, 0xf8010d29, 0x35ffff8b),
      P(0x91004128, 0xa900a528, 0x5100056b, 0xaa0803e9, 0x35ffff8b)),
+    # 14324 (Server 2016 TP5; as above, other registers)
+    (P(0x910021a8, 0xf80105a8, 0x51000529, 0xf8010d8c, 0x35ffff89),
+     P(0x91004188, 0xa900b188, 0x51000529, 0xaa0803ec, 0x35ffff89)),
 ]
 
 def pe_checksum(d):
