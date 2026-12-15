@@ -47,6 +47,29 @@ If you have only an install image (`.wim` or `.esd`), give that instead. The scr
 
 The menu is needed because the patched files no longer carry Microsoft's signature.
 
+## UTM settings
+
+Builds 16299 and later need no special settings: in UTM choose **Virtualize** → **Windows**, select the patched ISO as the boot ISO, and keep the defaults.
+
+The oldest builds need a few changes. Make them in the VM's settings (select the VM, then click the settings button at the top right) before the first boot. Tested with UTM 5.0.9: 10586 and 14901 boot to the sign-in screen with these settings. The 14324 column follows the QEMU settings that installed it, but wasn't tried in UTM.
+
+| Setting in UTM | 10586 | 14324 | 14901 |
+| --- | --- | --- | --- |
+| **QEMU** → **QEMU Machine Properties** | `highmem=off,gic-version=2,kernel-irqchip=off` | leave empty | `highmem=off` |
+| **QEMU** → **Arguments** (add each line with **New…**) | `-rtc` and `base=2016-01-24,clock=vm` | `-rtc` and `base=2016-04-20,clock=vm` | `-rtc` and `base=2016-09-01,clock=vm` |
+| **QEMU** → **Use local time for base clock** | off | off | off |
+| **System** → memory | 2048 MiB | 2048 MiB or more | 2048 MiB |
+| **Display** → **Emulated Display Card** | `virtio-ramfb` | `virtio-ramfb` | `virtio-ramfb` |
+| Disk (**Drives**) → **Interface** | **VirtIO** | **VirtIO** | **VirtIO** |
+
+Notes:
+- **QEMU Machine Properties** is added to QEMU's `-machine` option. `highmem=off` keeps all devices below 4 GB, so the VM can't have more than about 3 GB of memory. `gic-version=2,kernel-irqchip=off` gives 10586 the older interrupt controller its HAL needs, emulated by QEMU instead of by macOS.
+- The **Arguments** entries set the VM's clock to a date before each build expires. The **Command Line** box below them shows the full QEMU command, so you can check that `-rtc` is there. Leave **Use local time for base clock** off so UTM doesn't add its own clock setting.
+- Use `virtio-ramfb` for the display. With plain `ramfb`, UTM's window stays on "Guest has not initialized the display (yet)".
+- The disk must use the **VirtIO** interface. Setup in these builds has no working NVMe or AHCI driver, so load the `viostor\w10\ARM64` driver with **Load driver** (see [Older builds](#older-builds)).
+- UTM adds both a USB tablet and a USB mouse. On 14324, clicks from the tablet don't register; click **Capture Input** in the VM window's toolbar so the mouse is used instead (press Control+Option to release it).
+- Build 16176 also needs **Input** → **USB Support** set to **USB 2.0** instead of **USB 3.0 (XHCI)**.
+
 ## Supported builds
 
 Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), Insider builds 16176, 16296, 17133, 17760, 18267 and 18348, Windows Server 2016 builds 14324 and 14901, and build 10586 (1511). For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
