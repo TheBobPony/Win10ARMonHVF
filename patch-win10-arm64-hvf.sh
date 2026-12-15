@@ -10,24 +10,28 @@
 # Older builds (14324-18363, including releases 1709, 1803, 1809 and 1909) have the
 # same instruction. Up to 1809 they also need hal.dll and pci.sys fixes, or they
 # hang at the boot logo.
+# Build 10586 has no problem instruction in its kernel. It needs pci.sys and
+# winload.efi fixes, and its 32-bit ARM support turned off.
 # Each fix is applied only where the file needs it.
 #
 # What it does:
 #   1. Replaces that instruction with an equivalent one in every kernel on the ISO
-#      (and fixes hal.dll and pci.sys where needed).
+#      (and fixes hal.dll, pci.sys and winload.efi where needed).
 #   2. Turns on advancedoptions so the Startup Settings menu appears at every boot.
 #   3. Builds a new ISO. The original is not changed.
 #
 # At every boot, press 7 (Disable driver signature enforcement) in Startup Settings.
 #
 # Usage: ./patch-win10-arm64-hvf.sh [input.iso] [output.iso]
+#        ./patch-win10-arm64-hvf.sh install.wim [output.wim]   (patches just the image)
 # Needs: macOS, python3, wimlib (brew install wimlib)
 
 set -euo pipefail
 
 MIN_BUILD=19041
 MAX_BUILD=19570
-EXTRA_BUILDS=" 14324 16176 16296 16299 17133 17134 17760 17763 18267 18348 18362 18363 "   # Also supported (tested) outside the range
+EXTRA_BUILDS=" 10586 14324 16176 16296 16299 17133 17134 17760 17763 18267 18348 18362 18363 "   # Also supported (tested) outside the range
+NO_KERNEL_FIX=" 10586 "   # Builds whose kernel needs no change (other files do)
 
 # --- UI helpers
 if [[ -t 1 ]]; then B=$'\e[1m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'; else B= R= G= Y= C= N=; fi
@@ -61,7 +65,7 @@ cleanup() {
     if [[ -n $MNT ]]; then hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -force -quiet "$MNT" 2>/dev/null || true; fi
     [[ -n $WORK && -d $WORK ]] && rm -rf "$WORK"
     [[ -n ${CAFF_PID:-} ]] && kill "$CAFF_PID" 2>/dev/null || true
-    if (( rc != 0 )); then printf '\n%sStopped. Temporary files were removed; your original ISO was not changed.%s\n' "$Y" "$N" >&2; fi
+    if (( rc != 0 )); then printf '\n%sStopped. Temporary files were removed; your original file was not changed.%s\n' "$Y" "$N" >&2; fi
 }
 trap cleanup EXIT
 trap 'printf "\n%s✘  Unexpected error on line %s (exit code %s).%s\n" "$R$B" "$LINENO" "$?" "$N" >&2' ERR
@@ -97,7 +101,7 @@ step "Choose your Windows 10 ARM64 ISO"
 ISO=${1:-}
 while true; do
     if [[ -z $ISO ]]; then
-        say "Drag the .iso file into this window (or type/paste its path), then press Return:"
+        say "Drag the .iso file (or an install.wim / install.esd) into this window (or type/paste its path), then press Return:"
         read -r -p "> " ISO || exit 1
     fi
     ISO=$(clean_path "$ISO")
@@ -105,19 +109,22 @@ while true; do
     warn "File not found: $ISO"; ISO=
 done
 ok "$ISO ($(human "$(stat -L -f %z "$ISO")"))"
+# A bare install image (.wim/.esd) is patched on its own: no ISO is built
+MODE=iso; EXT=iso
+case $(printf '%s' "${ISO##*.}" | tr 'A-Z' 'a-z') in wim|esd) MODE=wim; EXT=wim ;; esac
 
-# --- Output ISO
+# --- Output file
 base=$(basename "$ISO"); base=${base%.*}
-DEF_OUT="$(dirname "$ISO")/${base}-HVF-patched.iso"
+DEF_OUT="$(dirname "$ISO")/${base}-HVF-patched.$EXT"
 OUT=${2:-}
 if [[ -z $OUT ]]; then
-    say "Where should the patched ISO be saved? Press Return for:"
+    say "Where should the patched $( [[ $MODE == iso ]] && echo ISO || echo image ) be saved? Press Return for:"
     say "  $DEF_OUT"
     read -r -p "> " OUT || exit 1
 fi
 OUT=$(clean_path "${OUT:-$DEF_OUT}")
-[[ -d $OUT ]] && OUT="$OUT/${base}-HVF-patched.iso"
-[[ $OUT == *.iso ]] || OUT="$OUT.iso"
+[[ -d $OUT ]] && OUT="$OUT/${base}-HVF-patched.$EXT"
+[[ $OUT == *.$EXT ]] || OUT="$OUT.$EXT"
 mkdir -p "$(dirname "$OUT")" 2>/dev/null || die "Can't create folder $(dirname "$OUT")"
 [[ -w $(dirname "$OUT") ]] || die "Folder isn't writable: $(dirname "$OUT")"
 OUT=$(abspath "$OUT")
@@ -393,6 +400,27 @@ def cmd_fix(kind, src, dst):
     ck, co = pe_checksum(d); struct.pack_into('<I', d, co, ck)
     open(dst, 'wb').write(d); print('patched at file offset %#x' % i); return 0
 
+# --- winload.efi (build 10586): sets SCTLR_EL1 to 0x511d, leaving out the bits that
+# are fixed at 1 on ARMv8.0. Apple Silicon implements them, so PAN stays on and the
+# kernel hangs at the boot logo. Makes it 0x30d0591d, the value build 14324 uses:
+# mov x3,#0x511d -> #0x591d, and three repeated ANDs in the function that writes
+# SCTLR_EL1 become ORRs that set the rest (TSCXT, EIS, SPAN, nTLSMD, LSMAOE).
+WL_MOV = (P(0xd28a23a3), P(0xd28b23a3))
+WL_FUNC = (P(0xd5381004, 0xd28200a5, 0x8a250084, 0x927df084, 0x927ff884, 0x9273f884, 0x927df884, 0xd5181004),
+           P(0xd5381004, 0xd28200a5, 0x8a250084, 0x927df084, 0xb26c0063, 0xb26a0463, 0xb2640463, 0xd5181004))
+
+def cmd_winload(src, dst):
+    """Exit codes: 0 patched, 3 already patched, 4 not needed, 5 partial match."""
+    d = bytearray(open(src, 'rb').read())
+    hits = lambda p: [i for i in range(0, len(d) - len(p) + 1, 4) if d[i:i+len(p)] == p]
+    mo, mn, fo, fn = hits(WL_MOV[0]), hits(WL_MOV[1]), hits(WL_FUNC[0]), hits(WL_FUNC[1])
+    if (len(mn), len(fn), len(mo), len(fo)) == (1, 1, 0, 0): open(dst, 'wb').write(d); print('already patched'); return 3
+    if not mo: print('not needed'); return 4
+    if (len(mo), len(fo), len(mn), len(fn)) != (1, 1, 0, 0): print('unexpected pattern counts'); return 5
+    d[mo[0]:mo[0]+4] = WL_MOV[1]; d[fo[0]:fo[0]+len(WL_FUNC[0])] = WL_FUNC[1]
+    ck, co = pe_checksum(d); struct.pack_into('<I', d, co, ck)
+    open(dst, 'wb').write(d); print('patched at file offsets %#x and %#x' % (mo[0], fo[0])); return 0
+
 # --- BCD editing
 class Hive:
     def __init__(s, path):
@@ -541,12 +569,18 @@ def cmd_eltorito(iso, nsect512):
 if __name__ == '__main__':
     cmd, args = sys.argv[1], sys.argv[2:]
     cmds = {'kernel': cmd_kernel, 'bcd': cmd_bcd, 'eltorito': cmd_eltorito,
-            'hal': cmd_hal, 'pci': lambda *a: cmd_fix('pci', *a)}
+            'hal': cmd_hal, 'pci': lambda *a: cmd_fix('pci', *a), 'winload': cmd_winload}
     sys.exit(cmds[cmd](*args))
 PYEOF
 pyh() { python3 -I "$PY" "$@"; }
 
 # --- Inspect the ISO
+if [[ $MODE == wim ]]; then
+    step "Reading the image"
+    INST_KIND=$(printf '%s' "${ISO##*.}" | tr 'A-Z' 'a-z'); INST_SRC=$ISO
+    wimlib-imagex info "$INST_SRC" >/dev/null 2>&1 || die "wimlib couldn't read that file. Is it a Windows .wim or .esd image?"
+    ok "Found a .$INST_KIND image"
+else
 step "Reading the ISO"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MNT" "$ISO" >/dev/null 2>&1 || die "macOS couldn't open that file as a disc image. Is it an .iso?"
 S="$MNT/sources"
@@ -558,13 +592,14 @@ elif [[ -f $S/install.swm ]]; then INST_KIND=swm
 else die "No sources/install.wim, install.esd or install.swm found on the ISO."; fi
 INST_SRC="$S/install.$INST_KIND"
 ok "Found boot.wim and install.$INST_KIND"
+fi
 
 wim_field() { wimlib-imagex info "$1" "$2" 2>/dev/null | awk -F': *' -v k="$3" '$1==k{print $2; exit}'; }
 IMG_COUNT=$(wimlib-imagex info "$INST_SRC" 2>/dev/null | awk -F': *' '$1=="Image Count"{print $2; exit}') || true
 [[ $IMG_COUNT =~ ^[0-9]+$ && $IMG_COUNT -ge 1 ]] || die "Couldn't read install.$INST_KIND."
 
 say ""
-say "  Editions in this ISO:"
+say "  Editions in this $( [[ $MODE == iso ]] && echo ISO || echo image ):"
 LOWEST=999999 HIGHEST=0 ARM_OK=1
 for ((i = 1; i <= IMG_COUNT; i++)); do
     info=$(wimlib-imagex info "$INST_SRC" $i 2>/dev/null) || die "Couldn't read edition $i of install.$INST_KIND."
@@ -578,7 +613,9 @@ for ((i = 1; i <= IMG_COUNT; i++)); do
     (( build < LOWEST )) && LOWEST=$build
     (( build > HIGHEST )) && HIGHEST=$build
 done
-(( ARM_OK )) || die "This ISO contains non-ARM64 editions. This fix applies only to Windows 10 on ARM (ARM64) ISOs."
+(( ARM_OK )) || die "This $MODE contains non-ARM64 editions. This fix applies only to Windows 10 on ARM (ARM64)."
+KERNEL_OPTIONAL=0
+(( LOWEST == HIGHEST )) && [[ $NO_KERNEL_FIX == *" $LOWEST "* ]] && KERNEL_OPTIONAL=1
 
 # --- Build range check
 if (( LOWEST == HIGHEST )) && [[ $EXTRA_BUILDS == *" $LOWEST "* ]]; then
@@ -595,6 +632,13 @@ if (( LOWEST == HIGHEST )) && [[ $EXTRA_BUILDS == *" $LOWEST "* ]]; then
         warn "for AHCI or NVMe disks: use a VirtIO disk and load the VirtIO viostor driver (w10/ARM64)."
         warn "Use a USB mouse, not a USB tablet (its clicks don't work)."
     fi
+    if (( LOWEST == 10586 )); then
+        warn "Build 10586: its HAL supports only GICv2. In QEMU use -M virt,gic-version=2 with"
+        warn "-accel hvf,kernel-irqchip=off. Use a VirtIO disk with the viostor driver (w10/ARM64)"
+        warn "and a USB mouse, and set the VM clock to early 2016 (it expires on 15 July 2016)."
+        warn "32-bit ARM programs are turned off in the image: Apple Silicon can't run them, and"
+        warn "on this build trying to stops Windows with a blue screen. See the README for setup."
+    fi
 elif (( LOWEST < MIN_BUILD || HIGHEST > MAX_BUILD )); then
     say ""
     warn "UNSUPPORTED BUILD: this ISO is build ${LOWEST}$( (( HIGHEST != LOWEST )) && echo "–$HIGHEST")."
@@ -609,36 +653,45 @@ else
 fi
 
 # --- Check the kernel early
-step "Checking the Setup kernel"
-BOOT_COUNT=$(wimlib-imagex info "$S/boot.wim" 2>/dev/null | awk -F': *' '$1=="Image Count"{print $2; exit}')
-wimlib-imagex extract "$S/boot.wim" "$BOOT_COUNT" /Windows/System32/ntoskrnl.exe --dest-dir="$WORK/k/probe" --no-acls >/dev/null 2>&1 \
-    || die "Couldn't read ntoskrnl.exe from boot.wim."
+if [[ $MODE == wim ]]; then
+    step "Checking the kernel"
+    wimlib-imagex extract "$INST_SRC" 1 /Windows/System32/ntoskrnl.exe --dest-dir="$WORK/k/probe" --no-acls >/dev/null 2>&1 \
+        || die "Couldn't read ntoskrnl.exe from the image."
+else
+    step "Checking the Setup kernel"
+    BOOT_COUNT=$(wimlib-imagex info "$S/boot.wim" 2>/dev/null | awk -F': *' '$1=="Image Count"{print $2; exit}')
+    wimlib-imagex extract "$S/boot.wim" "$BOOT_COUNT" /Windows/System32/ntoskrnl.exe --dest-dir="$WORK/k/probe" --no-acls >/dev/null 2>&1 \
+        || die "Couldn't read ntoskrnl.exe from boot.wim."
+fi
 rc=0; msg=$(pyh kernel "$WORK/k/probe/ntoskrnl.exe" "$WORK/k/probe/out.exe") || rc=$?
 case $rc in
     0) ok "Found the faulting instruction sequence; it can be patched." ;;
-    3) ok "This ISO's Setup kernel is already patched; the rest will be checked too." ;;
-    4) die "This kernel doesn't contain the instruction that crashes on Apple Silicon, so it doesn't need this patch. Install it as-is." ;;
+    3) ok "This kernel is already patched; the rest will be checked too." ;;
+    4) (( KERNEL_OPTIONAL )) && ok "This build's kernel needs no change; other files will be patched." \
+        || die "This kernel doesn't contain the instruction that crashes on Apple Silicon, so it doesn't need this patch. Install it as-is." ;;
     *) die "This kernel isn't one this patcher recognises ($msg). It can't be patched automatically." ;;
 esac
 
 say ""
-say "Ready to build the patched ISO. This takes roughly 10–30 minutes and needs about $(human $NEED) of temporary space."
+say "Ready to build the patched $( [[ $MODE == iso ]] && echo ISO || echo image ). This takes roughly 10–30 minutes and needs about $(human $NEED) of temporary space."
 ask_yn "Start now?" y || die "Cancelled. Nothing was changed."
 
 # --- Copy the ISO contents
+if [[ $MODE == iso ]]; then
 step "Copying ISO contents"
 rsync -a --exclude '/sources/install.wim' --exclude '/sources/install.esd' --exclude '/sources/install*.swm' \
       --exclude '/sources/boot.wim' "$MNT/" "$WORK/media/" || die "Copying the ISO contents failed."
 chmod -R u+w "$WORK/media"
 ok "Done"
+fi
 
-patch_cached() { # patch_cached kernel|hal|pci FILE: print the path of a patched copy (cached), "" if not needed
+patch_cached() { # patch_cached kernel|hal|pci|winload FILE: print the path of a patched copy (cached), "" if not needed
     local kind=$1 src=$2 sha out rc
     sha=$(shasum -a 256 "$src" | cut -c1-64); out="$WORK/k/$kind-$sha"
     if [[ -f $out.none ]]; then echo ""; return 0; fi
     if [[ ! -f $out ]]; then
         rc=0; msg=$(pyh "$kind" "$src" "$out" 2>&1) || rc=$?
-        if [[ $kind != kernel && $rc == 4 ]]; then : > "$out.none"; echo ""; return 0; fi
+        if [[ ($kind != kernel || $KERNEL_OPTIONAL == 1) && $rc == 4 ]]; then : > "$out.none"; echo ""; return 0; fi
         if [[ $rc != 0 && $rc != 3 ]]; then rm -f "$out"; echo "ERR:$msg"; return 1; fi
     fi
     echo "$out"
@@ -646,23 +699,32 @@ patch_cached() { # patch_cached kernel|hal|pci FILE: print the path of a patched
 
 # Patch every image in a .wim (with_template=1 also does BCD-Template and WinRE)
 patch_wim() {
-    local wim=$1 label=$2 tpl=${3:-0} n i tmp pnt cmds sha re
+    local wim=$1 label=$2 tpl=${3:-0} n i tmp pnt cmds sha re kfix f d build
     n=$(wimlib-imagex info "$wim" | awk -F': *' '$1=="Image Count"{print $2; exit}')
     for ((i = 1; i <= n; i++)); do
-        tmp="$WORK/k/x-${label//[^A-Za-z0-9]/}-$i"; rm -rf "$tmp"; mkdir -p "$tmp"; cmds="$tmp/cmds"; : > "$cmds"
+        tmp="$WORK/k/x-${label//[^A-Za-z0-9]/}-$i"; rm -rf "$tmp"; mkdir -p "$tmp"; cmds="$tmp/cmds"; : > "$cmds"; kfix=0
         if wimlib-imagex extract "$wim" $i /Windows/System32/ntoskrnl.exe --dest-dir="$tmp" --no-acls >/dev/null 2>&1; then
             pnt=$(patch_cached kernel "$tmp/ntoskrnl.exe") || die "$label image $i: kernel can't be patched (${pnt#ERR:})."
-            printf 'add "%s" /Windows/System32/ntoskrnl.exe\n' "$pnt" >> "$cmds"
+            [[ -n $pnt ]] && { printf 'add "%s" /Windows/System32/ntoskrnl.exe\n' "$pnt" >> "$cmds"; kfix=1; }
         else
             warn "$label image $i has no ntoskrnl.exe; skipping its kernel."
         fi
-        # Older builds also need hal.dll and pci.sys fixes (files that don't need them are left alone)
-        for f in hal:/Windows/System32/hal.dll pci:/Windows/System32/drivers/pci.sys; do
-            mkdir -p "$tmp/${f%%:*}"
-            wimlib-imagex extract "$wim" $i "${f#*:}" --dest-dir="$tmp/${f%%:*}" --no-acls >/dev/null 2>&1 || continue
-            pnt=$(patch_cached "${f%%:*}" "$tmp/${f%%:*}/$(basename "${f#*:}")") || die "$label image $i: $(basename "${f#*:}") can't be patched (${pnt#ERR:})."
+        # Older builds also need hal.dll, pci.sys and winload.efi fixes (files that don't need them are left alone)
+        d=0
+        for f in hal:/Windows/System32/hal.dll pci:/Windows/System32/drivers/pci.sys \
+                 winload:/Windows/System32/winload.efi winload:/Windows/System32/Boot/winload.efi; do
+            d=$((d + 1)); mkdir -p "$tmp/$d"
+            wimlib-imagex extract "$wim" $i "${f#*:}" --dest-dir="$tmp/$d" --no-acls >/dev/null 2>&1 || continue
+            pnt=$(patch_cached "${f%%:*}" "$tmp/$d/$(basename "${f#*:}")") || die "$label image $i: ${f#*:} can't be patched (${pnt#ERR:})."
             [[ -n $pnt ]] && printf 'add "%s" %s\n' "$pnt" "${f#*:}" >> "$cmds"
         done
+        # Build 10586 stops with a blue screen (PANIC_STACK_SWITCH) when a 32-bit ARM program
+        # starts, as Apple Silicon can't run 32-bit ARM code. Without wowarmhw.dll such programs
+        # fail to start instead.
+        build=$(wimlib-imagex info "$wim" $i | awk -F': *' '$1=="Build"{print $2; exit}')
+        if [[ $NO_KERNEL_FIX == *" $build "* ]] && wimlib-imagex dir "$wim" $i --path=/Windows/System32/wowarmhw.dll >/dev/null 2>&1; then
+            printf 'rename /Windows/System32/wowarmhw.dll /Windows/System32/wowarmhw.dll.disabled\n' >> "$cmds"
+        fi
         if (( tpl )); then
             if wimlib-imagex extract "$wim" $i /Windows/System32/config/BCD-Template --dest-dir="$tmp" --no-acls >/dev/null 2>&1; then
                 chmod u+w "$tmp/BCD-Template"; pyh bcd "$tmp/BCD-Template" >/dev/null || die "Couldn't edit BCD-Template in image $i."
@@ -670,8 +732,10 @@ patch_wim() {
             else
                 warn "$label image $i has no BCD-Template; the installed system won't get the boot settings automatically."
             fi
-            # Recovery image (named Winre.wim or winre.wim)
-            re=$(wimlib-imagex dir "$wim" $i --path=/Windows/System32/Recovery 2>/dev/null | grep -i '^/Windows/System32/Recovery/winre\.wim$' | head -1) || true
+            # Recovery image (named Winre.wim or winre.wim; build 10586 keeps it in \Recovery\WindowsRE)
+            re=$( { wimlib-imagex dir "$wim" $i --path=/Windows/System32/Recovery 2>/dev/null
+                    wimlib-imagex dir "$wim" $i --path=/Recovery/WindowsRE 2>/dev/null; } \
+                  | grep -i -e '^/Windows/System32/Recovery/winre\.wim$' -e '^/Recovery/WindowsRE/winre\.wim$' | head -1) || true
             if [[ -n $re ]] && wimlib-imagex extract "$wim" $i "$re" --dest-dir="$tmp/re" --no-acls >/dev/null 2>&1; then
                 sha=$(shasum -a 256 "$tmp/re/$(basename "$re")" | cut -c1-64)
                 if [[ ! -f $WORK/k/winre-$sha.wim ]]; then
@@ -688,13 +752,46 @@ patch_wim() {
             wimlib-imagex update "$wim" $i < "$cmds" >/dev/null 2>&1 || die "Updating $label image $i failed."
             # Check it worked
             rm -rf "$tmp/v"; mkdir -p "$tmp/v"
-            wimlib-imagex extract "$wim" $i /Windows/System32/ntoskrnl.exe --dest-dir="$tmp/v" --no-acls >/dev/null 2>&1 \
-                && { rc=0; pyh kernel "$tmp/v/ntoskrnl.exe" "$tmp/v/chk" >/dev/null || rc=$?; [[ $rc == 3 ]] || die "Verification failed for $label image $i."; }
+            if (( kfix )); then
+                wimlib-imagex extract "$wim" $i /Windows/System32/ntoskrnl.exe --dest-dir="$tmp/v" --no-acls >/dev/null 2>&1 \
+                    && { rc=0; pyh kernel "$tmp/v/ntoskrnl.exe" "$tmp/v/chk" >/dev/null || rc=$?; [[ $rc == 3 ]] || die "Verification failed for $label image $i."; }
+            fi
+            if grep -q ' /Windows/System32/winload.efi$' "$cmds"; then
+                wimlib-imagex extract "$wim" $i /Windows/System32/winload.efi --dest-dir="$tmp/v" --no-acls >/dev/null 2>&1 \
+                    && { rc=0; pyh winload "$tmp/v/winload.efi" "$tmp/v/chk" >/dev/null || rc=$?; [[ $rc == 3 ]] || die "Verification failed for $label image $i (winload.efi)."; }
+            fi
         fi
         ok "$label image $i of $n: $(wimlib-imagex info "$wim" $i | awk -F': *' '$1=="Name"{print $2; exit}')"
         rm -rf "$tmp"
     done
 }
+
+# --- A bare install image: patch it and stop (no boot.wim, no ISO)
+if [[ $MODE == wim ]]; then
+    step "Preparing the image"
+    case $INST_KIND in
+        wim) cp "$INST_SRC" "$WORK/install.wim" ;;
+        esd) say "    Converting install.esd to install.wim (this is the slow part)…"
+             wimlib-imagex export "$INST_SRC" all "$WORK/install.wim" --compress=LZX >/dev/null || die "Converting install.esd failed." ;;
+    esac
+    chmod u+w "$WORK/install.wim"
+    ok "Ready"
+    step "Patching the image (system files, WinRE and boot settings)"
+    patch_wim "$WORK/install.wim" "install" 1
+    say "    Rebuilding the image…"
+    wimlib-imagex optimize "$WORK/install.wim" >/dev/null 2>&1 || die "Rebuilding the image failed."
+    rm -f "$OUT"; mv "$WORK/install.wim" "$OUT"
+    ok "$(basename "$OUT") ($(human "$(stat -f %z "$OUT")"))"
+    say ""
+    say "${G}${B}Done!${N}  Patched image:"
+    say "  $OUT"
+    say ""
+    say "${B}How to install:${N} apply it to a disk from Windows PE with DISM, then run bcdboot."
+    say "The README's section on build 10586 has the steps and the QEMU settings."
+    say "After bcdboot, run ${B}bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {default} nointegritychecks on${N}"
+    say "(S: is the EFI partition), or Boot Manager will refuse the patched winload.efi."
+    exit 0
+fi
 
 # --- boot.wim
 step "Patching boot.wim (Windows Setup environment)"
@@ -762,7 +859,7 @@ hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MNT" "$OUT" >/dev/n
 rm -rf "$WORK/k/final"; mkdir -p "$WORK/k/final"
 wimlib-imagex extract "$MNT/sources/boot.wim" "$BOOT_COUNT" /Windows/System32/ntoskrnl.exe --dest-dir="$WORK/k/final" --no-acls >/dev/null 2>&1
 rc=0; pyh kernel "$WORK/k/final/ntoskrnl.exe" "$WORK/k/final/c" >/dev/null || rc=$?
-[[ $rc == 3 ]] || die "The Setup kernel in the new ISO isn't patched."
+[[ $rc == 3 || ($rc == 4 && $KERNEL_OPTIONAL == 1) ]] || die "The Setup kernel in the new ISO isn't patched."
 hdiutil detach -quiet "$MNT" 2>/dev/null || true; MNT=
 ok "Files and patched kernel present"
 

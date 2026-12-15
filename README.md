@@ -6,7 +6,7 @@ Windows 10 ARM64 (builds 19041–19045) crashes during Setup on Macs with Apple 
 
 The cause is one instruction in the Windows kernel that Apple Silicon won't run. This script makes a copy of your Windows 10 ARM64 ISO with that instruction replaced by an equivalent one.
 
-Older builds (16176 to 18363, including the 1709, 1803, 1809 and 1909 releases, and Windows Server 2016 Technical Preview 5 build 14324) have the same instruction. Builds up to 1809 also hang at the boot logo; for those the script also fixes `hal.dll` and `pci.sys`. It checks each file and patches only what that build needs.
+Older builds (16176 to 18363, including the 1709, 1803, 1809 and 1909 releases, and Windows Server 2016 Technical Preview 5 build 14324) have the same instruction. Builds up to 1809 also hang at the boot logo; for those the script also fixes `hal.dll` and `pci.sys`. Build 10586 (version 1511) needs fixes to `pci.sys` and `winload.efi` instead of the kernel. The script checks each file and patches only what that build needs.
 
 ![Windows 10 version 1709 (build 16299.461) running in Parallels on an Apple M5 MacBook Air](screenshots/win10-1709-parallels-m5.webp)
 
@@ -33,6 +33,12 @@ You can also pass the paths directly:
 ./patch-win10-arm64-hvf.sh input.iso output.iso
 ```
 
+If you have only an install image (`.wim` or `.esd`), give that instead. The script then patches the image and saves it as `<name>-HVF-patched.wim`, without building an ISO:
+
+```bash
+./patch-win10-arm64-hvf.sh install.wim install-patched.wim
+```
+
 ## Installing Windows
 
 1. Boot the VM from the patched ISO and press any key when asked.
@@ -43,7 +49,7 @@ The menu is needed because the patched files no longer carry Microsoft's signatu
 
 ## Supported builds
 
-Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), Insider builds 16176, 16296, 17133, 17760, 18267 and 18348, and Windows Server 2016 build 14324. For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
+Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), Insider builds 16176, 16296, 17133, 17760, 18267 and 18348, Windows Server 2016 build 14324, and build 10586 (1511). For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
 
 ### Older builds
 
@@ -60,6 +66,7 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
 | 18267 | patched | patched | patched | boots, keyboard works |
 | 18348 | patched | not needed | not needed | boots, keyboard works |
 | 14324 (Server 2016 TP5) | patched | patched | patched | installs and reaches the desktop (see below) |
+| 10586 (1511) | not needed | not needed | patched | reaches the desktop; also needs `winload.efi` patched (see below) |
 
 - **Interrupt controller (`hal.dll`):** before build 18348 (1903), the HAL expects firmware setup that VMs don't do. The patch lets it accept the VM's interrupt controller (GICv3) and route interrupts itself.
 - **PCI driver (`pci.sys`):** before build 18348, it uses an instruction pattern that Apple's hypervisor can't handle. The patch replaces it.
@@ -70,7 +77,36 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
   - **Clock:** the build expires on 15 July 2016, so set the VM's clock to April 2016 (QEMU: `-rtc base=2016-04-20,clock=vm`).
   - **Mouse:** the absolute USB tablet doesn't click. Use a USB mouse instead (QEMU: `-device usb-mouse` in place of `-device usb-tablet`). The keyboard works on USB 3 (xHCI).
   - **Known issues:** the Start menu doesn't open, so use **Win+R** to run programs. PowerShell can't start (this preview has no .NET).
-- Only 16299 and 14324 have been installed all the way to the desktop. The others were tested by booting to Setup and using the keyboard there.
+- **Build 10586 (version 1511, `th2_bnb_arm64`):** reaches the desktop. It was only released as an `install.wim`, so patch that with the script and apply it to a disk yourself. The fixes it needs:
+  - **Boot loader (`winload.efi`):** it sets the CPU's system control register (`SCTLR_EL1`) to `0x511d`, which leaves out bits that are fixed at 1 on the CPUs it was written for. Apple Silicon implements them, so a protection that blocks the kernel from touching user memory (PAN) stays on, and Windows hangs at the boot logo. The patch makes it `0x30d0591d`, the value build 14324 uses.
+  - **32-bit ARM:** when a 32-bit ARM program starts, this build stops with a blue screen (`PANIC_STACK_SWITCH`), because Apple Silicon can't run 32-bit ARM code. The script renames `Windows\System32\wowarmhw.dll` to `wowarmhw.dll.disabled`, so such programs fail to start instead.
+  - **PCI driver (`pci.sys`):** the same fix as 14324. The kernel and `hal.dll` need no change.
+
+  Installing, as in [BetaWiki's guide](https://betawiki.net/wiki/Windows_10_build_10586.1078_(th2_bnb_arm64)):
+  1. Boot a Windows PE or Setup disc in the VM with a VirtIO disk and a USB drive holding the patched image and the `viostor\w10\ARM64` driver. The Setup environment of a patched 14324 ISO works (press Shift+F10 for a command prompt).
+  2. Load the driver (`drvload viostor.inf`), then use `diskpart` to make a GPT disk with a 100 MB FAT32 EFI partition, a 16 MB MSR partition and an NTFS partition.
+  3. `dism /apply-image /imagefile:E:\install-patched.wim /index:1 /applydir:W:\`, then `dism /image:W:\ /add-driver /driver:E:\viostor\viostor.inf`, then `bcdboot W:\Windows /s S: /f UEFI`.
+  4. Turn off signature checks for the new boot entry: `bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {default} nointegritychecks on`. Without it, Boot Manager refuses the patched `winload.efi` (error 0xc0000428) before any menu appears, so choosing Disable Driver Signature Enforcement isn't enough.
+  5. The Startup Settings menu appears at every boot. Press **Enter** (or **7**) to start Windows.
+
+  QEMU settings that work: `-M virt,highmem=off,gic-version=2 -accel hvf,kernel-irqchip=off -cpu host -m 2048`, a VirtIO disk (`-device virtio-blk-pci`), `-device qemu-xhci -device usb-kbd -device usb-mouse`, and `-rtc base=2016-01-24,clock=vm` (the build expires on 15 July 2016). Its HAL supports only the older GICv2 interrupt controller, and HVF can emulate that only with `kernel-irqchip=off`.
+
+  **Setup restarts after the settings pages:** after the last "Customize settings" page, Windows restarts and goes back to "Hi there". The same happens without HVF, under QEMU's CPU emulation (TCG); the step that creates the user account fails without a network. To get past it, press **Shift+F10** on the "Hi there" page and run:
+
+  ```
+  net user User <password> /add /y
+  net localgroup Administrators User /add
+  reg add HKLM\SYSTEM\Setup /v OOBEInProgress /t REG_DWORD /d 0 /f
+  reg add HKLM\SYSTEM\Setup /v SetupType /t REG_DWORD /d 0 /f
+  reg add HKLM\SYSTEM\Setup /v SystemSetupInProgress /t REG_DWORD /d 0 /f
+  reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State /v ImageState /t REG_SZ /d IMAGE_STATE_COMPLETE /f
+  shutdown /r /t 0
+  ```
+
+  Then sign in as **User**. An extra `defaultuser0` account is left on the sign-in screen.
+
+  **Known issues:** the Start menu doesn't open, so use **Win+R** to run programs. 32-bit ARM programs don't run. The recovery environment's launcher is broken in this build; BetaWiki's guide shows how to point it at the Command Prompt instead.
+- Only 16299, 14324 and 10586 have been installed all the way to the desktop. The others were tested by booting to Setup and using the keyboard there.
 
 ## Built-in apps close as soon as they open
 
@@ -108,7 +144,8 @@ python3 tools/patch_pci.py pci.sys pci-patched.sys
 |---|---|---|
 | `patch_nt.py` | `Windows\System32\ntoskrnl.exe` | all supported builds |
 | `patch_hal.py` | `Windows\System32\hal.dll` | 14324 to 18267 |
-| `patch_pci.py` | `Windows\System32\drivers\pci.sys` | 14324 to 18267 |
+| `patch_pci.py` | `Windows\System32\drivers\pci.sys` | 10586 to 18267 |
+| `patch_winload.py` | `Windows\System32\winload.efi` | 10586 |
 
 Exit codes: 0 patched, 3 already patched (the file is copied unchanged), 4 not needed, 5 unrecognized file (nothing is written). Tested on the original files from builds 14324, 16176, 16296, 16299, 17133, 17134, 17760, 17763, 18267, 18348, 18363 and 19044. The patched files aren't signed by Microsoft, so Windows still needs driver signature enforcement disabled (**7** at Startup Settings).
 
