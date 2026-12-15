@@ -7,7 +7,7 @@
 #
 # The problem: builds 19041-19045 have one kernel instruction that Apple Silicon
 # won't run, so Setup crashes with SYSTEM_THREAD_EXCEPTION_NOT_HANDLED.
-# Older builds (14324-18363, including releases 1709, 1803, 1809 and 1909) have the
+# Older builds (14324-18363, including 14901, including releases 1709, 1803, 1809 and 1909) have the
 # same instruction. Up to 1809 they also need hal.dll and pci.sys fixes, or they
 # hang at the boot logo.
 # Build 10586 has no problem instruction in its kernel. It needs pci.sys and
@@ -30,7 +30,7 @@ set -euo pipefail
 
 MIN_BUILD=19041
 MAX_BUILD=19570
-EXTRA_BUILDS=" 10586 14324 16176 16296 16299 17133 17134 17760 17763 18267 18348 18362 18363 "   # Also supported (tested) outside the range
+EXTRA_BUILDS=" 10586 14324 14901 16176 16296 16299 17133 17134 17760 17763 18267 18348 18362 18363 "   # Also supported (tested) outside the range
 NO_KERNEL_FIX=" 10586 "   # Builds whose kernel needs no change (other files do)
 
 # --- UI helpers
@@ -320,12 +320,12 @@ def hal_sites(d):
         n = W(o + 4)
         if (n & 0xffffffe0) == 0xd538cc80 and (st180(w) or isb(w, o, st180)):
             out['percpu'].append((o, not st180(w), 'imm', n & 31))
-        # percpu, build 14324: ldr xM,=0x10180 ... mov wV,#-1 ; str wV,[xB,xM]  (clear all GICR_ICENABLER0)
+        # percpu, builds 14324/14901: ldr xM,=0x10180 ... movn wV,#imm ; str wV,[xB,xM]  (GICR_ICENABLER0)
         ow, hk = orig(o, strro)
         if ow is not None:
             m = (ow >> 16) & 31
             if any(lit(o - 4*k) == 0x10180 and W(o - 4*k) & 31 == m for k in range(1, 7)) \
-                    and any(W(o - 4*k) == 0x12800000 | ow & 31 for k in range(1, 4)):
+                    and any(W(o - 4*k) & 0xffe0001f == 0x12800000 | ow & 31 for k in range(1, 4)):
                 out['percpu'].append((o, hk, 'reg', m))
         # dist: add wR,wI,#0x60 ... str wV,[xB,xR,lsl #2] ... add wX,wY,#0xc00
         if streg(w) or isb(w, o, streg):
@@ -372,8 +372,8 @@ def cmd_hal(src, dst):
         form, r = st[k][0][2], st[k][0][3]
         if form == 'imm':      # orig ; movn wT,#0 ; str wT,[xB,#0x80] ; b back
             code = [w, 0x12800000 | r, 0xb9008000 | ((w >> 5) & 31) << 5 | r]
-        elif form == 'reg':    # orig ; sub xM,xM,#0x100 ; str wV,[xB,xM] ; add xM,xM,#0x100 ; b back
-            code = [w, 0xd1040000 | r << 5 | r, w, 0x91040000 | r << 5 | r]
+        elif form == 'reg':    # orig ; movn wV,#0 ; sub xM,xM,#0x100 ; str wV,[xB,xM] ; add xM,xM,#0x100 ; b back
+            code = [w, 0x12800000 | w & 31, 0xd1040000 | r << 5 | r, w, 0x91040000 | r << 5 | r]
         elif form == 'lsl':    # orig ; sub wR,wR,#0x40 ; str wV,[xB,xR,lsl #2] ; b back
             code = [w, 0x51010000 | r << 5 | r, w]
         else:                  # orig ; sub wI,wI,#0x100 ; str wV,[xB,wI,uxtw] ; add wI,wI,#0x100 ; b back
@@ -631,6 +631,11 @@ if (( LOWEST == HIGHEST )) && [[ $EXTRA_BUILDS == *" $LOWEST "* ]]; then
         warn "It expires on 15 July 2016: set the VM clock to April 2016. Setup has no working driver"
         warn "for AHCI or NVMe disks: use a VirtIO disk and load the VirtIO viostor driver (w10/ARM64)."
         warn "Use a USB mouse, not a USB tablet (its clicks don't work)."
+    fi
+    if (( LOWEST == 14901 )); then
+        warn "Build 14901: set it up like 14324 (VirtIO disk with viostor, USB mouse, text boot menu with"
+        warn "'Disable Driver Signature Enforcement'). In QEMU use -M virt,highmem=off, or USB won't start."
+        warn "Set the VM clock to September 2016."
     fi
     if (( LOWEST == 10586 )); then
         warn "Build 10586: its HAL supports only GICv2. In QEMU use -M virt,gic-version=2 with"

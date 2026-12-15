@@ -6,7 +6,7 @@ Windows 10 ARM64 (builds 19041–19045) crashes during Setup on Macs with Apple 
 
 The cause is one instruction in the Windows kernel that Apple Silicon won't run. This script makes a copy of your Windows 10 ARM64 ISO with that instruction replaced by an equivalent one.
 
-Older builds (16176 to 18363, including the 1709, 1803, 1809 and 1909 releases, and Windows Server 2016 Technical Preview 5 build 14324) have the same instruction. Builds up to 1809 also hang at the boot logo; for those the script also fixes `hal.dll` and `pci.sys`. Build 10586 (version 1511) needs fixes to `pci.sys` and `winload.efi` instead of the kernel. The script checks each file and patches only what that build needs.
+Older builds (16176 to 18363, including the 1709, 1803, 1809 and 1909 releases, and Windows Server 2016 preview builds 14324 and 14901) have the same instruction. Builds up to 1809 also hang at the boot logo; for those the script also fixes `hal.dll` and `pci.sys`. Build 10586 (version 1511) needs fixes to `pci.sys` and `winload.efi` instead of the kernel. The script checks each file and patches only what that build needs.
 
 ![Windows 10 version 1709 (build 16299.461) running in Parallels on an Apple M5 MacBook Air](screenshots/win10-1709-parallels-m5.webp)
 
@@ -49,7 +49,7 @@ The menu is needed because the patched files no longer carry Microsoft's signatu
 
 ## Supported builds
 
-Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), Insider builds 16176, 16296, 17133, 17760, 18267 and 18348, Windows Server 2016 build 14324, and build 10586 (1511). For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
+Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), Insider builds 16176, 16296, 17133, 17760, 18267 and 18348, Windows Server 2016 builds 14324 and 14901, and build 10586 (1511). For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
 
 ### Older builds
 
@@ -65,6 +65,7 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
 | 17760 | patched | patched | patched | boots, keyboard works |
 | 18267 | patched | patched | patched | boots, keyboard works |
 | 18348 | patched | not needed | not needed | boots, keyboard works |
+| 14901 (Server, rs_onecore) | patched | patched | patched | installs and reaches the desktop (see below) |
 | 14324 (Server 2016 TP5) | patched | patched | patched | installs and reaches the desktop (see below) |
 | 10586 (1511) | not needed | not needed | patched | reaches the desktop; also needs `winload.efi` patched (see below) |
 
@@ -77,6 +78,11 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
   - **Clock:** the build expires on 15 July 2016, so set the VM's clock to April 2016 (QEMU: `-rtc base=2016-04-20,clock=vm`).
   - **Mouse:** the absolute USB tablet doesn't click. Use a USB mouse instead (QEMU: `-device usb-mouse` in place of `-device usb-tablet`). The keyboard works on USB 3 (xHCI).
   - **Known issues:** the Start menu doesn't open, so use **Win+R** to run programs. PowerShell can't start (this preview has no .NET).
+- **Build 14901 (Windows Server, `rs_onecore_base_sc`):** installs and reaches the desktop with 4 CPUs. Set it up like 14324 (VirtIO disk with `viostor`, USB mouse, the text boot menu with **Disable Driver Signature Enforcement**), plus:
+  - **Memory layout:** start QEMU with `-M virt,highmem=off`. With the default layout, Windows can't start the USB controller (Code 12, a resource conflict), so the keyboard, mouse and USB install media don't work.
+  - **Clock:** set it to September 2016 (QEMU: `-rtc base=2016-09-01,clock=vm`).
+  - **`hal.dll`:** this build leaves the IPI interrupts (SGIs 8–15) enabled where 14324 turns all of them off. The patch handles both and puts every SGI and PPI in Group 1, so the CPUs can signal each other. Without it, Windows hangs at the boot logo whenever the VM has more than one CPU.
+  - Setup asks for an Administrator password and finishes normally; it doesn't restart in a loop like 10586.
 - **Build 10586 (version 1511, `th2_bnb_arm64`):** reaches the desktop. It was only released as an `install.wim`, so patch that with the script and apply it to a disk yourself. The fixes it needs:
   - **Boot loader (`winload.efi`):** it sets the CPU's system control register (`SCTLR_EL1`) to `0x511d`, which leaves out bits that are fixed at 1 on the CPUs it was written for. Apple Silicon implements them, so a protection that blocks the kernel from touching user memory (PAN) stays on, and Windows hangs at the boot logo. The patch makes it `0x30d0591d`, the value build 14324 uses.
   - **32-bit ARM:** when a 32-bit ARM program starts, this build stops with a blue screen (`PANIC_STACK_SWITCH`), because Apple Silicon can't run 32-bit ARM code. The script renames `Windows\System32\wowarmhw.dll` to `wowarmhw.dll.disabled`, so such programs fail to start instead.
@@ -106,7 +112,7 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
   Then sign in as **User**. An extra `defaultuser0` account is left on the sign-in screen.
 
   **Known issues:** the Start menu doesn't open, so use **Win+R** to run programs. 32-bit ARM programs don't run. The recovery environment's launcher is broken in this build; BetaWiki's guide shows how to point it at the Command Prompt instead.
-- Only 16299, 14324 and 10586 have been installed all the way to the desktop. The others were tested by booting to Setup and using the keyboard there.
+- Only 16299, 14324, 14901 and 10586 have been installed all the way to the desktop. The others were tested by booting to Setup and using the keyboard there.
 
 ## Built-in apps close as soon as they open
 
@@ -147,7 +153,7 @@ python3 tools/patch_pci.py pci.sys pci-patched.sys
 | `patch_pci.py` | `Windows\System32\drivers\pci.sys` | 10586 to 18267 |
 | `patch_winload.py` | `Windows\System32\winload.efi` | 10586 |
 
-Exit codes: 0 patched, 3 already patched (the file is copied unchanged), 4 not needed, 5 unrecognized file (nothing is written). Tested on the original files from builds 14324, 16176, 16296, 16299, 17133, 17134, 17760, 17763, 18267, 18348, 18363 and 19044. The patched files aren't signed by Microsoft, so Windows still needs driver signature enforcement disabled (**7** at Startup Settings).
+Exit codes: 0 patched, 3 already patched (the file is copied unchanged), 4 not needed, 5 unrecognized file (nothing is written). Tested on the original files from builds 14324, 14901, 16176, 16296, 16299, 17133, 17134, 17760, 17763, 18267, 18348, 18363 and 19044. The patched files aren't signed by Microsoft, so Windows still needs driver signature enforcement disabled (**7** at Startup Settings).
 
 ## Notes
 
