@@ -12,6 +12,7 @@
 # hang at the boot logo.
 # Build 10586 has no problem instruction in its kernel. It needs pci.sys and
 # winload.efi fixes, and its 32-bit ARM support turned off.
+# Build 9834 (Windows PE only) needs hal.dll, pci.sys and winload.efi fixes.
 # Each fix is applied only where the file needs it.
 #
 # What it does:
@@ -27,11 +28,12 @@
 # Needs: macOS, python3, wimlib (brew install wimlib)
 
 set -euo pipefail
+export WIMLIB_IMAGEX_IGNORE_CASE=1   # Paths in images differ in case between builds (drivers vs Drivers)
 
 MIN_BUILD=19041
 MAX_BUILD=19570
-EXTRA_BUILDS=" 10586 14324 14901 16176 16296 16299 17133 17134 17760 17763 18267 18348 18362 18363 "   # Also supported (tested) outside the range
-NO_KERNEL_FIX=" 10586 "   # Builds whose kernel needs no change (other files do)
+EXTRA_BUILDS=" 9834 10586 14324 14901 16176 16296 16299 17133 17134 17760 17763 18267 18348 18362 18363 "   # Also supported (tested) outside the range
+NO_KERNEL_FIX=" 9834 10586 "   # Builds whose kernel needs no change (other files do)
 
 # --- UI helpers
 if [[ -t 1 ]]; then B=$'\e[1m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'; else B= R= G= Y= C= N=; fi
@@ -167,7 +169,7 @@ KERNEL = [
      P(0x91004188, 0xa900b188, 0x51000529, 0xaa0803ec, 0x35ffff89)),
 ]
 
-# --- pci.sys (builds 14324-18267): MSI-X table writes use post-indexed stores,
+# --- pci.sys (builds 9834 and 10586-18267): MSI-X table writes use post-indexed stores,
 # which Apple's hypervisor can't emulate. Replaced with two plain 64-bit stores.
 FIXES = {
     'pci': [
@@ -284,7 +286,12 @@ def cmd_kernel(src, dst):
 #   probe:  accept a GICv3 without Security Extensions (otherwise: hang at boot logo)
 #   percpu: also put SGIs/PPIs in Group 1 (GICR_IGROUPR0), as build 18348 does
 #   dist:   also put SPIs in Group 1 (GICD_IGROUPR)
-# The last two go in small code caves at the end of .text.
+# The last two go in small code caves at the end of .text. They are looked for
+# only in HALs that use GICv3 system registers (9834 and 10586 support GICv2 only).
+# Build 9834 needs a fourth fix instead:
+#   psci:   it calls PSCI_VERSION and uses the PSCI 0.2 function IDs only when the
+#           major version is 0, so on PSCI 1.x (QEMU) it has no CPU_ON and stops
+#           with HAL_INITIALIZATION_FAILED. Use them for any version >= 0.2.
 def hal_sites(d):
     W = lambda o: struct.unpack_from('<I', d, o)[0]
     def isb(w, o=None, want=None):     # a hook: branch to a cave that starts with the original store
@@ -309,8 +316,21 @@ def hal_sites(d):
     streg = lambda x: (x & 0xffe0fc00) == 0xb8207800
     strro = lambda x: (x & 0xffe0fc00) == 0xb8206800      # str wT,[xN,xM]
     struxtw = lambda x: (x & 0xffe0fc00) == 0xb8204800    # str wT,[xN,wM,uxtw]
-    out = {'probe': [], 'percpu': [], 'dist': []}
-    for o in range(0x400, len(d) - 64, 4):
+    out = {'probe': [], 'percpu': [], 'dist': [], 'psci': []}
+    # psci: lsr wA,wB,#16 ; cbnz wA,.. ; uxth wA,wB ; cmp wA,#2 ; .. csel xD,xN,xM,hs
+    #  ->   lsr wA,wB,#16 ; nop      ; uxth wA,wB ; cmp wB,#2 ; .. csel xD,xN,xM,ge
+    for o in range(0x400, len(d) - 32, 4):
+        w = W(o)
+        if w & 0xfffffc00 != 0x53107c00: continue
+        a, b = w & 31, (w >> 5) & 31
+        if W(o + 8) != 0x53003c00 | b << 5 | a: continue
+        n, c = W(o + 4), W(o + 12)
+        done = n == 0xd503201f and c == 0x7100081f | b << 5
+        if not done and (n & 0xff00001f != 0x35000000 | a or c != 0x7100081f | a << 5): continue
+        cs = [o + 4*k for k in range(4, 8) if W(o + 4*k) & 0xffe0fc00 == (0x9a80a000 if done else 0x9a802000)]
+        if cs: out['psci'].append((o, done, cs[0], b))
+    gicv3 = any(W(o) & 0xffdff000 == 0xd518c000 for o in range(0x400, len(d) - 4, 4))  # mrs/msr ICC_*
+    for o in range(0x400, len(d) - 64, 4) if gicv3 else ():
         w = W(o)
         # probe: mov xN,#0xffe8 (GICD_PIDR2) ... ldr w8,[x0,#4] ; tbnz w8,#10,+0xc
         if w == 0xb9400408 and W(o + 4) in (0x37500068, 0x14000003) \
@@ -369,6 +389,10 @@ def cmd_hal(src, dst):
         o = st[k][0][0]; w = struct.unpack_from('<I', d, o)[0]
         if k == 'probe':
             struct.pack_into('<I', d, o, 0x14000003); continue
+        if k == 'psci':
+            cs, b = st[k][0][2], st[k][0][3]
+            struct.pack_into('<I', d, o + 4, 0xd503201f); struct.pack_into('<I', d, o + 12, 0x7100081f | b << 5)
+            struct.pack_into('<I', d, cs, struct.unpack_from('<I', d, cs)[0] | 0x8000); continue
         form, r = st[k][0][2], st[k][0][3]
         if form == 'imm':      # orig ; movn wT,#0 ; str wT,[xB,#0x80] ; b back
             code = [w, 0x12800000 | r, 0xb9008000 | ((w >> 5) & 31) << 5 | r]
@@ -387,6 +411,34 @@ def cmd_hal(src, dst):
     ck, co = pe_checksum(d); struct.pack_into('<I', d, co, ck)
     open(dst, 'wb').write(d); print('patched: %s' % ', '.join(todo)); return 0
 
+# Build 9834 copies each MSI-X entry from a stack slot in loops of another shape:
+#   mov wC,#4 ; sub wC,wC,#1 ; ldr w8,[x12,xD] ; str w8,[xD],#4 ; cbnz wC,-12
+# where x12 = (sp + off) - xD. Each becomes
+#   ldr x8,[sp,#off] ; str x8,[xD] ; ldr x8,[sp,#off+8] ; str x8,[xD,#8] ; nop
+def pci_loops(d):
+    """[(file offset, patched, D, off)] for each such loop."""
+    W = lambda o: struct.unpack_from('<I', d, o)[0]
+    def slot(o):              # off from: add x8,sp,#off ; sub x12,x8,xS  (shortly before o)
+        for k in range(1, 40):
+            if W(o - 4*k) & 0xffe0ffff == 0xcb00010c:
+                x = W(o - 4*k - 4)
+                return (x >> 10) & 0xfff if x & 0xffc003ff == 0x910003e8 else None
+        return None
+    out = []
+    for o in range(0x400, len(d) - 20, 4):
+        a = W(o)
+        if a & 0xffffffe0 == 0x52800080:
+            c = a & 31; dr = (W(o + 8) >> 16) & 31
+            if W(o + 4) == 0x51000400 | c << 5 | c and W(o + 8) == 0xb8606988 | dr << 16 \
+                    and W(o + 12) == 0xb8004408 | dr << 5 and W(o + 16) == 0x35ffffa0 | c:
+                out.append((o, False, dr, slot(o)))
+        elif a & 0xffc003ff == 0xf94003e8 and W(o + 16) == 0xd503201f:
+            off = ((a >> 10) & 0xfff) * 8; dr = (W(o + 4) >> 5) & 31
+            if W(o + 4) == 0xf9000008 | dr << 5 and W(o + 8) == a + (1 << 10) \
+                    and W(o + 12) == 0xf9000408 | dr << 5 and slot(o) == off:
+                out.append((o, True, dr, off))
+    return out
+
 def cmd_fix(kind, src, dst):
     """pci.sys. The patterns are alternatives: exactly one may match.
     Exit codes: 0 patched, 3 already patched, 4 not needed, 5 ambiguous."""
@@ -395,12 +447,21 @@ def cmd_fix(kind, src, dst):
     if any(d.count(o) > 1 for o, n in fixes) or len(old) + len(new) > 1:
         print('ambiguous: %d pattern(s) match' % (len(old) + len(new))); return 5
     if new: open(dst, 'wb').write(d); print('already patched'); return 3
-    if not old: print('not needed'); return 4
+    if not old:
+        lp = pci_loops(d); todo = [x for x in lp if not x[1]]
+        if not lp: print('not needed'); return 4
+        if not todo: open(dst, 'wb').write(d); print('already patched'); return 3
+        if any(off is None or off % 8 for o, p, dr, off in todo): print('unexpected loop shape'); return 5
+        for o, p, dr, off in todo:
+            d[o:o+20] = struct.pack('<5I', 0xf94003e8 | (off // 8) << 10, 0xf9000008 | dr << 5,
+                                    0xf94003e8 | (off // 8 + 1) << 10, 0xf9000408 | dr << 5, 0xd503201f)
+        ck, co = pe_checksum(d); struct.pack_into('<I', d, co, ck)
+        open(dst, 'wb').write(d); print('patched %d loops' % len(todo)); return 0
     o, n = old[0]; i = d.find(o); d[i:i+len(o)] = n
     ck, co = pe_checksum(d); struct.pack_into('<I', d, co, ck)
     open(dst, 'wb').write(d); print('patched at file offset %#x' % i); return 0
 
-# --- winload.efi (build 10586): sets SCTLR_EL1 to 0x511d, leaving out the bits that
+# --- winload.efi (builds 9834 and 10586): sets SCTLR_EL1 to 0x519d/0x511d, leaving out the bits that
 # are fixed at 1 on ARMv8.0. Apple Silicon implements them, so PAN stays on and the
 # kernel hangs at the boot logo. Makes it 0x30d0591d, the value build 14324 uses:
 # mov x3,#0x511d -> #0x591d, and three repeated ANDs in the function that writes
@@ -408,11 +469,24 @@ def cmd_fix(kind, src, dst):
 WL_MOV = (P(0xd28a23a3), P(0xd28b23a3))
 WL_FUNC = (P(0xd5381004, 0xd28200a5, 0x8a250084, 0x927df084, 0x927ff884, 0x9273f884, 0x927df884, 0xd5181004),
            P(0xd5381004, 0xd28200a5, 0x8a250084, 0x927df084, 0xb26c0063, 0xb26a0463, 0xb2640463, 0xd5181004))
+# Build 9834 writes SCTLR_EL1 directly (0x519d, same problem):
+#   mov x8,#0 ; tlbi vmalle1 ; dsb sy ; isb ; mov x8,#0x519d ; msr SCTLR_EL1,x8
+# The first mov only feeds tlbi's unused operand, so the two movs become
+#   movz x8,#0x591d ... movk x8,#0x30d0,lsl #16   (0x30d0591d)
+WL_9834 = (P(0xd2800008, 0xd5088708, 0xd5033f9f, 0xd5033fdf, 0xd28a33a8, 0xd5181008),
+           P(0xd28b23a8, 0xd5088708, 0xd5033f9f, 0xd5033fdf, 0xf2a61a08, 0xd5181008))
 
 def cmd_winload(src, dst):
     """Exit codes: 0 patched, 3 already patched, 4 not needed, 5 partial match."""
     d = bytearray(open(src, 'rb').read())
     hits = lambda p: [i for i in range(0, len(d) - len(p) + 1, 4) if d[i:i+len(p)] == p]
+    o9, n9 = hits(WL_9834[0]), hits(WL_9834[1])
+    if (len(o9), len(n9)) == (0, 1): open(dst, 'wb').write(d); print('already patched'); return 3
+    if (len(o9), len(n9)) == (1, 0):
+        d[o9[0]:o9[0]+len(WL_9834[0])] = WL_9834[1]
+        ck, co = pe_checksum(d); struct.pack_into('<I', d, co, ck)
+        open(dst, 'wb').write(d); print('patched at file offset %#x' % o9[0]); return 0
+    if o9 or n9: print('unexpected pattern counts'); return 5
     mo, mn, fo, fn = hits(WL_MOV[0]), hits(WL_MOV[1]), hits(WL_FUNC[0]), hits(WL_FUNC[1])
     if (len(mn), len(fn), len(mo), len(fo)) == (1, 1, 0, 0): open(dst, 'wb').write(d); print('already patched'); return 3
     if not mo: print('not needed'); return 4
@@ -637,6 +711,12 @@ if (( LOWEST == HIGHEST )) && [[ $EXTRA_BUILDS == *" $LOWEST "* ]]; then
         warn "'Disable Driver Signature Enforcement'). In QEMU use -M virt,highmem=off, or USB won't start."
         warn "Set the VM clock to September 2016."
     fi
+    if (( LOWEST == 9834 )); then
+        warn "Build 9834: only a Windows PE image exists. Like 10586, its HAL supports only GICv2: in QEMU"
+        warn "use -M virt,gic-version=2 with -accel hvf,kernel-irqchip=off. Boot it as a RAM disk with"
+        warn "'nointegritychecks' set in the BCD, and pick 'Disable Driver Signature Enforcement'"
+        warn "at the boot menu. The README has the steps."
+    fi
     if (( LOWEST == 10586 )); then
         warn "Build 10586: its HAL supports only GICv2. In QEMU use -M virt,gic-version=2 with"
         warn "-accel hvf,kernel-irqchip=off. Use a VirtIO disk with the viostor driver (w10/ARM64)"
@@ -781,8 +861,15 @@ if [[ $MODE == wim ]]; then
     esac
     chmod u+w "$WORK/install.wim"
     ok "Ready"
-    step "Patching the image (system files, WinRE and boot settings)"
-    patch_wim "$WORK/install.wim" "install" 1
+    # A Windows PE image (build 9834) has no WinRE and boots from a RAM disk: system files only
+    PE=0; [[ $(wim_field "$WORK/install.wim" 1 "Installation Type") == WindowsPE ]] && PE=1
+    if (( PE )); then
+        step "Patching the Windows PE image (system files)"
+        patch_wim "$WORK/install.wim" "Windows PE" 0
+    else
+        step "Patching the image (system files, WinRE and boot settings)"
+        patch_wim "$WORK/install.wim" "install" 1
+    fi
     say "    Rebuilding the image…"
     wimlib-imagex optimize "$WORK/install.wim" >/dev/null 2>&1 || die "Rebuilding the image failed."
     rm -f "$OUT"; mv "$WORK/install.wim" "$OUT"
@@ -791,6 +878,12 @@ if [[ $MODE == wim ]]; then
     say "${G}${B}Done!${N}  Patched image:"
     say "  $OUT"
     say ""
+    if (( PE )); then
+        say "${B}How to boot it:${N} use it as sources\\boot.wim on a FAT32 disk with Boot Manager, boot.sdi"
+        say "and a BCD that has ${B}nointegritychecks${N} turned on. The README's section on build 9834"
+        say "has the steps and the QEMU settings."
+        exit 0
+    fi
     say "${B}How to install:${N} apply it to a disk from Windows PE with DISM, then run bcdboot."
     say "The README's section on build 10586 has the steps and the QEMU settings."
     say "After bcdboot, run ${B}bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {default} nointegritychecks on${N}"

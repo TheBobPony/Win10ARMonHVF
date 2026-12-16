@@ -6,7 +6,7 @@ Windows 10 ARM64 (builds 19041–19045) crashes during Setup on Macs with Apple 
 
 The cause is one instruction in the Windows kernel that Apple Silicon won't run. This script makes a copy of your Windows 10 ARM64 ISO with that instruction replaced by an equivalent one.
 
-Older builds (16176 to 18363, including the 1709, 1803, 1809 and 1909 releases, and Windows Server 2016 preview builds 14324 and 14901) have the same instruction. Builds up to 1809 also hang at the boot logo; for those the script also fixes `hal.dll` and `pci.sys`. Build 10586 (version 1511) needs fixes to `pci.sys` and `winload.efi` instead of the kernel. The script checks each file and patches only what that build needs.
+Older builds (16176 to 18363, including the 1709, 1803, 1809 and 1909 releases, and Windows Server 2016 preview builds 14324 and 14901) have the same instruction. Builds up to 1809 also hang at the boot logo; for those the script also fixes `hal.dll` and `pci.sys`. Build 10586 (version 1511) needs fixes to `pci.sys` and `winload.efi` instead of the kernel, and build 9834 (the earliest ARM64 Windows PE) needs `hal.dll`, `pci.sys` and `winload.efi` fixes. The script checks each file and patches only what that build needs.
 
 ![Windows 10 version 1709 (build 16299.461) running in Parallels on an Apple M5 MacBook Air](screenshots/win10-1709-parallels-m5.webp)
 
@@ -72,7 +72,7 @@ Notes:
 
 ## Supported builds
 
-Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), Insider builds 16176, 16296, 17133, 17760, 18267 and 18348, Windows Server 2016 builds 14324 and 14901, and build 10586 (1511). For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
+Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709), 17134 (1803), 17763 (1809), 18362/18363 (1903/1909), Insider builds 16176, 16296, 17133, 17760, 18267 and 18348, Windows Server 2016 builds 14324 and 14901, build 10586 (1511), and Windows PE build 9834. For any other build the script warns you that it's unsupported and untested, and asks whether to continue. Build 19577 and later don't need this patch.
 
 ### Older builds
 
@@ -91,8 +91,9 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
 | 14901 (Server, rs_onecore) | patched | patched | patched | installs and reaches the desktop (see below) |
 | 14324 (Server 2016 TP5) | patched | patched | patched | installs and reaches the desktop (see below) |
 | 10586 (1511) | not needed | not needed | patched | reaches the desktop; also needs `winload.efi` patched (see below) |
+| 9834 (Windows PE) | not needed | patched | patched | boots to the Windows PE command prompt; also needs `winload.efi` patched (see below) |
 
-- **Interrupt controller (`hal.dll`):** before build 18348 (1903), the HAL expects firmware setup that VMs don't do. The patch lets it accept the VM's interrupt controller (GICv3) and route interrupts itself.
+- **Interrupt controller (`hal.dll`):** before build 18348 (1903), the HAL expects firmware setup that VMs don't do. The patch lets it accept the VM's interrupt controller (GICv3) and route interrupts itself. The HALs of 10586 and 9834 support only GICv2 and need none of this; 9834's needs a different fix (see below).
 - **PCI driver (`pci.sys`):** before build 18348, it uses an instruction pattern that Apple's hypervisor can't handle. The patch replaces it.
 - **Build 16176:** Setup has no USB 3 driver, so set the VM's USB controller to USB 2.0. Keyboard and mouse still don't work in Setup on QEMU/UTM, even without the patch, so installing isn't tested.
 - **Build 14324 (Windows Server 2016 Technical Preview 5):** installs and reaches the desktop. It needs a few things the other builds don't:
@@ -135,7 +136,23 @@ Builds 19041 to 19570 are supported, plus these tested older builds: 16299 (1709
   Then sign in as **User**. An extra `defaultuser0` account is left on the sign-in screen.
 
   **Known issues:** the Start menu doesn't open, so use **Win+R** to run programs. 32-bit ARM programs don't run. The recovery environment's launcher is broken in this build; BetaWiki's guide shows how to point it at the Command Prompt instead.
-- Only 16299, 14324, 14901 and 10586 have been installed all the way to the desktop. The others were tested by booting to Setup and using the keyboard there.
+- **Build 9834 (`fbl_partner_eeap`, Windows PE only):** the earliest ARM64 Windows PE build, from September 2014. Only a Windows PE image (`winpe.wim`) exists, and it boots to its command prompt with 4 CPUs. Patch it with the script (`./patch-win10-arm64-hvf.sh winpe.wim winpe-patched.wim`). The fixes it needs:
+  - **Boot loader (`winload.efi`):** the same problem as 10586. It sets `SCTLR_EL1` to `0x519d`; the patch makes it `0x30d0591d`.
+  - **`hal.dll`:** the HAL asks the firmware which PSCI version it implements and knows only 0.1 and 0.2. QEMU reports 1.1, so the HAL falls back to PSCI 0.1, has no way to start CPUs, and stops with `HAL_INITIALIZATION_FAILED` (0x5C). PSCI 1.x uses the same function numbers as 0.2, so the patch makes the HAL use them for any version from 0.2 up.
+  - **PCI driver (`pci.sys`):** the same problem as later builds, in five loops of another shape. The kernel needs no change.
+
+  The image has no installer, so it boots as a RAM disk. To make a boot disk on the Mac:
+  1. Make a 400 MB FAT32 disk image and open it: `hdiutil create -size 400m -fs "MS-DOS FAT32" -layout MBRSPUD -volname PE9834 pe.dmg`, then `hdiutil attach pe.dmg`.
+  2. Copy onto it:
+     - `EFI/BOOT/BOOTAA64.EFI`: Boot Manager from the image, `Windows\Boot\EFI\bootmgfw.efi` (`wimlib-imagex extract winpe-patched.wim 1 /Windows/Boot/EFI/bootmgfw.efi`).
+     - `EFI/Microsoft/Boot/BCD` and `boot/boot.sdi`: from a Windows 10 ARM64 ISO patched by this script (any build; the patched BCD already shows the boot menu).
+     - `sources/boot.wim`: the patched `winpe-patched.wim`.
+  3. Turn off signature checks for the boot entry, or Boot Manager refuses the patched `winload.efi` (0xc0000428): `python3 tools/bcd_loadoptions.py --bool /Volumes/PE9834/EFI/Microsoft/Boot/BCD {7619dcc9-fafe-11d9-b411-000476eba25f} 16000048` (that's `nointegritychecks` on the ISO's Windows Setup entry).
+  4. Run `hdiutil detach /Volumes/PE9834`, then `hdiutil convert pe.dmg -format UDTO -o pe` and rename `pe.cdr` to `pe.img` (a raw disk image).
+  5. Boot it. At the text **Advanced Boot Options** menu, press Down 7 times to **Disable Driver Signature Enforcement** and press **Enter**. A normal start fails because the patched `hal.dll` isn't signed.
+
+  QEMU settings that work: `-M virt,gic-version=2,highmem=off -accel hvf,kernel-irqchip=off -cpu host -smp 4 -m 2048`, the image as a VirtIO disk (`-drive if=none,id=pe,format=raw,file=pe.img -device virtio-blk-pci,drive=pe`), `-device qemu-xhci -device usb-kbd -device usb-tablet`, and `-rtc base=2014-09-10,clock=vm`. Its HAL supports only GICv2, as in 10586. The clock was set to September 2014 in testing; whether the build needs it wasn't checked. It wasn't tried in UTM.
+- Only 16299, 14324, 14901 and 10586 have been installed all the way to the desktop. 9834 has no installer; it was booted to its command prompt. The others were tested by booting to Setup and using the keyboard there.
 
 ## Built-in apps close as soon as they open
 
@@ -167,16 +184,17 @@ The `tools` folder has standalone patchers for each file, for example to fix an 
 python3 tools/patch_nt.py ntoskrnl.exe ntoskrnl-patched.exe
 python3 tools/patch_hal.py hal.dll hal-patched.dll
 python3 tools/patch_pci.py pci.sys pci-patched.sys
+python3 tools/patch_winload.py winload.efi winload-patched.efi
 ```
 
 | Tool | File | Builds that need it |
 |---|---|---|
 | `patch_nt.py` | `Windows\System32\ntoskrnl.exe` | all supported builds |
-| `patch_hal.py` | `Windows\System32\hal.dll` | 14324 to 18267 |
-| `patch_pci.py` | `Windows\System32\drivers\pci.sys` | 10586 to 18267 |
-| `patch_winload.py` | `Windows\System32\winload.efi` | 10586 |
+| `patch_hal.py` | `Windows\System32\hal.dll` | 9834, 14324 to 18267 |
+| `patch_pci.py` | `Windows\System32\drivers\pci.sys` | 9834, 10586 to 18267 |
+| `patch_winload.py` | `Windows\System32\winload.efi` | 9834, 10586 |
 
-Exit codes: 0 patched, 3 already patched (the file is copied unchanged), 4 not needed, 5 unrecognized file (nothing is written). Tested on the original files from builds 14324, 14901, 16176, 16296, 16299, 17133, 17134, 17760, 17763, 18267, 18348, 18363 and 19044. The patched files aren't signed by Microsoft, so Windows still needs driver signature enforcement disabled (**7** at Startup Settings).
+Exit codes: 0 patched, 3 already patched (the file is copied unchanged), 4 not needed, 5 unrecognized file (nothing is written). Tested on the original files from builds 9834, 10586, 14324, 14901, 16176, 16296, 16299, 17133, 17134, 17760, 17763, 18267, 18348, 18363 and 19044. The patched files aren't signed by Microsoft, so Windows still needs driver signature enforcement disabled (**7** at Startup Settings).
 
 ## Notes
 
